@@ -413,19 +413,18 @@ def _measure(context, argv, *, download):
                 )
         measurements.append((row, values, fmt, path, job_index))
 
-    if jobs and shutil.which("calibre-debug") is None:
-        # A missing worker is a setup refusal, not a per-row error
-        # (#163): refuse before anything runs, after the network fetches
-        # that download mode needed anyway.
-        print(
-            "ERROR: calibre-debug is required to estimate these statistics",
-            file=sys.stderr,
-        )
-        return 2
-    try:
-        statistics = _local_statistics(jobs, args) if jobs else []
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        statistics = [{"error": str(exc)}] * len(jobs)
+    statistics = []
+    if jobs:
+        try:
+            statistics = _local_statistics(jobs, args)
+        except OSError as exc:
+            # A missing worker refuses the whole verb up front (#163):
+            # one clean exit before any rows are reported, never a
+            # per-row error string after all the fetches already ran.
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        except (ValueError, subprocess.SubprocessError) as exc:
+            statistics = [{"error": str(exc)}] * len(jobs)
 
     for row, values, fmt, path, job_index in measurements:
         book_id = row["id"]
