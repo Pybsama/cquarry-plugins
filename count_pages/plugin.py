@@ -375,8 +375,6 @@ def _measure(context, argv, *, download):
         path = None
         local_metrics = requested_local
         if local_metrics:
-            if shutil.which("calibre-debug") is None:
-                raise OSError("calibre-debug is required to estimate these statistics")
             try:
                 paths = context.format_paths(book_id)
             except ValueError as exc:
@@ -415,6 +413,15 @@ def _measure(context, argv, *, download):
                 )
         measurements.append((row, values, fmt, path, job_index))
 
+    if jobs and shutil.which("calibre-debug") is None:
+        # A missing worker is a setup refusal, not a per-row error
+        # (#163): refuse before anything runs, after the network fetches
+        # that download mode needed anyway.
+        print(
+            "ERROR: calibre-debug is required to estimate these statistics",
+            file=sys.stderr,
+        )
+        return 2
     try:
         statistics = _local_statistics(jobs, args) if jobs else []
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
