@@ -1113,3 +1113,139 @@ class TestCurationPlugins(PluginTestCase):
         )
         self.assertEqual(rc, 2, err)
         self.assertEqual(self.scratch.read_bytes(), before)
+
+
+class TestAuditCorrectnessWave(PluginTestCase):
+    """The v0.27.5 audit-correctness wave (#153 + #155): an ISBN-10 X
+    splits only where a check digit can be, a truncated evidence payload
+    never reports complete coverage, a usable --json target is probed
+    before any book runs, and a short-but-clean cover page no longer
+    downgrades compare coverage to partial."""
+
+    PLUGIN_NAME = "audit_isbns"
+
+    def _seed_author(self, name) -> int:
+        with db_connect(self.scratch) as conn:
+            conn.execute(
+                "INSERT INTO books (title, path, uuid) VALUES ('B', 'p', 'u1')"
+            )
+            bid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute("INSERT INTO authors (name) VALUES (?)", (name,))
+            aid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO books_authors_link (book, author) VALUES (?, ?)",
+                (bid, aid),
+            )
+        return bid
+
+    def put_format(self, book_id, extension, build):
+        with db_connect(self.scratch) as con:
+            relative = con.execute(
+                "SELECT path FROM books WHERE id = ?", (book_id,)
+            ).fetchone()[0]
+            path = self.scratch.parent / relative / f"fixture.{extension}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            build(path)
+            con.execute(
+                "INSERT INTO data(book, format, name, uncompressed_size) VALUES (?, ?, ?, ?)",
+                (book_id, extension.upper(), "fixture", path.stat().st_size),
+            )
+        return path
+
+    def test_edition_class_ignores_x_inside_words(self) -> None:
+        from audit_isbns.plugin import _edition_class
+
+        text = "Paperback (export edition) ISBN 978-0-14-044568-8 more text"
+        start = text.index("978-")
+        end = start + len("978-0-14-044568-8")
+        self.assertEqual(_edition_class(text, start, end, corroborated=True), "print")
+
+    def test_compare_short_cover_page_keeps_coverage_complete(self) -> None:
+        from tests.test_extract_isbn import CONTAINER, _opf
+
+        def build(path, names, with_cover):
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("META-INF/container.xml", CONTAINER)
+                archive.writestr(
+                    "content.opf", _opf(len(names) + (1 if with_cover else 0))
+                )
+                n = 1
+                if with_cover:
+                    archive.writestr(f"doc{n}.xhtml", "<p>Cover</p>")
+                    n += 1
+                for name in names:
+                    archive.writestr(
+                        f"doc{n}.xhtml",
+                        "<p>" + " ".join(f"{name}w{i}" for i in range(300)) + "</p>",
+                    )
+                    n += 1
+
+        loose = self.tmp / "loose.epub"
+        build(loose, ("alpha", "beta"), with_cover=True)
+        self.put_format(
+            1, "epub", lambda path: build(path, ("beta", "alpha"), with_cover=True)
+        )
+        report = self.tmp / "compare.json"
+        with offline_network():
+            rc, out, err = self.run_verb(
+                [
+                    "compare",
+                    "--file",
+                    str(loose),
+                    "--held",
+                    "1:EPUB",
+                    "--format",
+                    "json",
+                    "--json",
+                    str(report),
+                ],
+                plugin_name="content_duplicates",
+            )
+        self.assertEqual(rc, 0, err)
+        payload = json.loads(out)
+        self.assertEqual({row["coverage"] for row in payload["inputs"]}, {"complete"})
+        (pair,) = payload["comparisons"]
+        self.assertEqual(pair["coverage"], "complete")
+        self.assertEqual(pair["missing_from_right"], [])
+        self.assertEqual(pair["extra_in_right"], [])
+
+    def test_symlinked_format_row_errors_per_book_not_crash(self) -> None:
+        # Issue #160: cquarry's format_paths raises ValueError on a
+        # symlinked or malformed row; the plugins report the book instead
+        # of crashing with a traceback.
+        import os
+
+        bid = self._seed_author("Symlink Author")
+        # Point the book at a directory whose EPUB is a symlink out of
+        # the library: cquarry's containment check refuses it.
+        relative = "Symlink Author/Symlink Book (1)"
+        (self.scratch.parent / relative).mkdir(parents=True, exist_ok=True)
+        outside = self.scratch.parent / "outside.epub"
+        outside.write_bytes(b"epub-ish")
+        os.symlink(outside, self.scratch.parent / relative / "fixture.epub")
+        with db_connect(self.scratch) as con:
+            con.execute(
+                "INSERT INTO data(book, format, name, uncompressed_size) "
+                "VALUES (?, 'EPUB', 'fixture', 8)",
+                (bid,),
+            )
+        for plugin, argv in (
+            ("count_pages", ["estimate", "--ids", f"{bid}", "--native-pages"]),
+            ("audit_isbns", ["scan", "--ids", f"{bid}"]),
+        ):
+            with self.subTest(plugin=plugin):
+                code, out, err = self.run_verb(
+                    argv, plugin_name=plugin, capabilities=("read",)
+                )
+                self.assertNotIn("Traceback", err + out, (plugin, err[:400]))
+                self.assertNotIn("invalid catalogued format path", err, plugin)
+
+    def test_audit_isbns_refuses_a_directory_json_before_any_book(self) -> None:
+        outdir = self.tmp / "outdir"
+        outdir.mkdir(parents=True, exist_ok=True)
+        code, _out, err = self.run_verb(
+            ["scan", "--id", "1", "--json", str(outdir)],
+            plugin_name="audit_isbns",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("needs a report file path", err)
