@@ -903,6 +903,7 @@ class TestModifyCorrectnessWave(PluginTestCase):
             original = Path(td) / "src.epub"
             _make_epub(original, ["<p>Fixture.</p>"])
             temp = Path(td) / "stage"
+
             def fake_worker(argv, **kwargs):
                 Path(argv[-1]).write_text('{"changed": false}')
                 return CompletedProcess(argv, 0)
