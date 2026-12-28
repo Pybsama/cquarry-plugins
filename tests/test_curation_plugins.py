@@ -762,27 +762,39 @@ class TestCurationPlugins(PluginTestCase):
                 "(book, pages, format, format_size, timestamp, needs_scan) VALUES (1, 12, 'PDF', 8, '2100-01-01 00:00:00', 1)"
             )
         result = CompletedProcess(["pdfinfo"], 0, stdout="Pages: 4\n")
-        with mock.patch("subprocess.run", return_value=result) as run:
-            rc, out, err = self.run_scan("audit_truncation", "--format", "json")
+        # The tool-present scenario (#167's contract): which() must point
+        # at a real pdfinfo or the new setup refusal fires first.
+        with mock.patch("shutil.which", return_value="/usr/bin/pdfinfo"):
+            with mock.patch("subprocess.run", return_value=result) as run:
+                rc, out, err = self.run_scan("audit_truncation", "--format", "json")
         self.assertEqual(rc, 1, err)
         self.assertEqual(run.call_args.args[0][0], "pdfinfo")
         self.assertEqual(
             [finding["class"] for finding in json.loads(out)["findings"]],
             ["page_count_mismatch", "stale_plugin_data"],
         )
-        with mock.patch("subprocess.run", return_value=result):
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/pdfinfo"),
+            mock.patch("subprocess.run", return_value=result),
+        ):
             rc, out, err = self.run_scan("audit_truncation", "--quiet")
         self.assertEqual((rc, out), (1, "1\n"), err)
 
         failure = CompletedProcess(["pdfinfo"], 1, stdout="")
-        with mock.patch("subprocess.run", return_value=failure):
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/pdfinfo"),
+            mock.patch("subprocess.run", return_value=failure),
+        ):
             rc, out, err = self.run_scan("audit_truncation", "--format", "json")
         self.assertEqual(rc, 0, err)
         self.assertEqual(json.loads(out), {"findings": [], "checked": 0, "skipped": 1})
 
         with db_connect(self.scratch) as con:
             con.execute("UPDATE books_pages_link SET pages = 0, format_size = 0")
-        with mock.patch("subprocess.run", return_value=result):
+        with (
+            mock.patch("shutil.which", return_value="/usr/bin/pdfinfo"),
+            mock.patch("subprocess.run", return_value=result),
+        ):
             rc, out, err = self.run_scan("audit_truncation", "--format", "json")
         self.assertEqual(rc, 1, err)
         self.assertTrue(
@@ -1208,6 +1220,42 @@ class TestAuditCorrectnessWave(PluginTestCase):
         self.assertEqual(pair["coverage"], "complete")
         self.assertEqual(pair["missing_from_right"], [])
         self.assertEqual(pair["extra_in_right"], [])
+
+    def test_audit_truncation_refuses_missing_pdfinfo(self) -> None:
+        # Issue #167: a library with real PDFs and no pdfinfo on PATH is
+        # a setup refusal (exit 2), never a silent "everything matches".
+        self.put_format(1, "pdf", lambda path: path.write_bytes(b"%PDF-1.4 fixture"))
+        # audit_truncation compares claimed pages (books_pages_link, the
+        # plugin's own table) against real pdfinfo output: give book 1 a
+        # claim so the scan has something to audit.
+        with db_connect(self.scratch) as con:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS books_pages_link "
+                "(book INTEGER PRIMARY KEY, pages INTEGER, algorithm INTEGER, "
+                " format TEXT, format_size INTEGER, timestamp TEXT, needs_scan INTEGER)"
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO books_pages_link "
+                "(book, pages, algorithm, format, format_size) "
+                "VALUES (1, 42, -1, 'PDF', 20)"
+            )
+        with mock.patch("shutil.which", return_value=None):
+            code, _out, err = self.run_verb(
+                ["scan", "--id", "1"], plugin_name="audit_truncation"
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("pdfinfo", err)
+
+    def test_comments_census_tag_abutting_hyphen_no_finding(self) -> None:
+        # Issue #166: an inline tag directly abutting a hyphen must not
+        # fabricate a spaced_hyphen_dash finding.
+        from comments_census.plugin import sweep_text
+
+        findings = sweep_text("<p><b>multi</b>-word title</p>")
+        self.assertEqual([f for f in findings if f["kind"] == "spaced_hyphen_dash"], [])
+        # Real spaced-hyphen prose still reports.
+        findings = sweep_text("<p>value - value</p>")
+        self.assertTrue(any(f["kind"] == "spaced_hyphen_dash" for f in findings))
 
     def test_symlinked_format_row_errors_per_book_not_crash(self) -> None:
         # Issue #160: cquarry's format_paths raises ValueError on a
