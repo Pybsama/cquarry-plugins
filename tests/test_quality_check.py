@@ -2401,6 +2401,38 @@ class TestCliCorrectnessWave(PluginTestCase):
             self.assertEqual(code, 2, argv)
             self.assertIn("ERROR", err)
 
+    def test_cover_thresholds_reject_nonfinite_values(self) -> None:
+        for flag in ("--cover-size", "--cover-aspect", "--cover-tolerance"):
+            for value in ("nan", "inf", "-inf"):
+                with self.subTest(flag=flag, value=value):
+                    argv = ["check", "--family", "covers", f"{flag}={value}"]
+                    if flag == "--cover-tolerance":
+                        argv += ["--cover-aspect", "0.66"]
+                    code, out, err = self.run_verb(argv)
+                    self.assertEqual((code, out), (2, ""), err)
+                    self.assertIn(flag, err)
+                    self.assertIn("finite", err)
+
+    def test_cover_aspect_needs_a_positive_ratio_but_allows_zero_tolerance(
+        self,
+    ) -> None:
+        bid = self._seed_author("Cover Author")
+        for options, expected in (
+            (["--cover-aspect", "0"], 2),
+            (["--cover-mode", "aspect", "--cover-aspect", "0"], 2),
+            (["--cover-aspect", "0.66", "--cover-tolerance", "-0.1"], 2),
+            (["--cover-mode", "aspect"], 0),
+            (["--cover-aspect", "0.66", "--cover-tolerance", "0"], 0),
+            (["--cover-size", "0.5"], 0),
+        ):
+            with self.subTest(options=options):
+                code, _out, err = self.run_verb(
+                    ["check", "--family", "covers", "--ids", str(bid), *options]
+                )
+                self.assertEqual(code, expected, err)
+                if expected == 2:
+                    self.assertIn(options[-2], err)
+
     def test_exclude_noop_leaves_config_untouched(self) -> None:
         import os
 

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from collections import defaultdict
@@ -244,6 +245,9 @@ def check(context, argv: list[str]) -> int:
         ("--cover-tolerance", args.cover_tolerance),
         ("--max-tags", args.max_tags),
     ):
+        if isinstance(value, float) and not math.isfinite(value):
+            print(f"ERROR: {flag} needs a finite value", file=sys.stderr)
+            return 2
         if value is not None and value < 0:
             print(f"ERROR: {flag} needs a non-negative value", file=sys.stderr)
             return 2
@@ -305,6 +309,10 @@ def check(context, argv: list[str]) -> int:
                 "ERROR: --cover-mode size needs a positive --cover-size",
                 file=sys.stderr,
             )
+            return 2
+    if args.family in ("all", "covers") and cover_mode == "aspect":
+        if args.cover_aspect is not None and args.cover_aspect <= 0:
+            print("ERROR: --cover-aspect needs a positive value", file=sys.stderr)
             return 2
     db = context.db
     try:
